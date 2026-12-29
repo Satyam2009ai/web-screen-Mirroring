@@ -5,10 +5,38 @@
   let width = 0;
   let height = 0;
   let nodes = [];
+  let sparks = [];
   const mouse = { x: -9999, y: -9999 };
-  const MAX_DIST = 145;
+  const MAX_DIST = 155;
+
+  const PALETTE = [
+    "0, 240, 255",    // cyan
+    "168, 85, 247",   // violet
+    "255, 79, 216",   // magenta
+    "52, 211, 153",   // mint
+    "253, 224, 71",   // gold
+  ];
 
   window.neuronPaused = false;
+
+  // Celebratory colourful spark burst (used on PIN match / Thank You!)
+  window.triggerNeuronBurst = () => {
+    const cx = width / 2;
+    const cy = height / 2;
+    for (let i = 0; i < 42; i++) {
+      const ang = (Math.PI * 2 * i) / 42 + Math.random() * 0.25;
+      const spd = 2.2 + Math.random() * 5.2;
+      sparks.push({
+        x: cx,
+        y: cy,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        r: 2.5 + Math.random() * 3.5,
+        life: 1,
+        color: PALETTE[i % PALETTE.length],
+      });
+    }
+  };
 
   function resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -18,25 +46,19 @@
     canvas.height = Math.floor(height * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const target = Math.min(68, Math.max(28, Math.floor((width * height) / 22000)));
-    if (nodes.length < target) {
-      while (nodes.length < target) {
-        nodes.push(createNode());
-      }
-    } else if (nodes.length > target) {
-      nodes = nodes.slice(0, target);
-    }
+    const target = Math.min(72, Math.max(30, Math.floor((width * height) / 21000)));
+    while (nodes.length < target) nodes.push(createNode());
+    if (nodes.length > target) nodes = nodes.slice(0, target);
   }
 
   function createNode() {
-    const isCyan = Math.random() > 0.42;
     return {
       x: Math.random() * width,
       y: Math.random() * height,
-      vx: (Math.random() - 0.5) * 0.42,
-      vy: (Math.random() - 0.5) * 0.42,
-      r: 1.6 + Math.random() * 1.9,
-      color: isCyan ? "34, 211, 238" : "139, 92, 246",
+      vx: (Math.random() - 0.5) * 0.48,
+      vy: (Math.random() - 0.5) * 0.48,
+      r: 1.8 + Math.random() * 2.2,
+      color: PALETTE[Math.floor(Math.random() * PALETTE.length)],
     };
   }
 
@@ -58,9 +80,12 @@
           const dy = n.y - m.y;
           const d = Math.hypot(dx, dy);
           if (d < MAX_DIST) {
-            const alpha = (1 - d / MAX_DIST) * 0.3;
-            ctx.strokeStyle = `rgba(99, 179, 237, ${alpha})`;
-            ctx.lineWidth = 0.85;
+            const alpha = (1 - d / MAX_DIST) * 0.34;
+            const grad = ctx.createLinearGradient(n.x, n.y, m.x, m.y);
+            grad.addColorStop(0, `rgba(${n.color}, ${alpha})`);
+            grad.addColorStop(1, `rgba(${m.color}, ${alpha})`);
+            ctx.strokeStyle = grad;
+            ctx.lineWidth = 1;
             ctx.beginPath();
             ctx.moveTo(n.x, n.y);
             ctx.lineTo(m.x, m.y);
@@ -69,10 +94,10 @@
         }
 
         const md = Math.hypot(n.x - mouse.x, n.y - mouse.y);
-        if (md < 180) {
-          const alpha = (1 - md / 180) * 0.45;
+        if (md < 185) {
+          const alpha = (1 - md / 185) * 0.52;
           ctx.strokeStyle = `rgba(${n.color}, ${alpha})`;
-          ctx.lineWidth = 1;
+          ctx.lineWidth = 1.25;
           ctx.beginPath();
           ctx.moveTo(n.x, n.y);
           ctx.lineTo(mouse.x, mouse.y);
@@ -81,11 +106,29 @@
 
         ctx.beginPath();
         ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(${n.color}, 0.82)`;
-        ctx.shadowColor = `rgba(${n.color}, 0.8)`;
-        ctx.shadowBlur = 8;
+        ctx.fillStyle = `rgba(${n.color}, 0.9)`;
+        ctx.shadowColor = `rgba(${n.color}, 0.85)`;
+        ctx.shadowBlur = 10;
         ctx.fill();
         ctx.shadowBlur = 0;
+      }
+
+      if (sparks.length) {
+        sparks = sparks.filter((s) => s.life > 0.03);
+        for (const s of sparks) {
+          s.x += s.vx;
+          s.y += s.vy;
+          s.vx *= 0.96;
+          s.vy *= 0.96;
+          s.life *= 0.94;
+          ctx.beginPath();
+          ctx.arc(s.x, s.y, s.r * s.life, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(${s.color}, ${s.life})`;
+          ctx.shadowColor = `rgba(${s.color}, 0.9)`;
+          ctx.shadowBlur = 12;
+          ctx.fill();
+          ctx.shadowBlur = 0;
+        }
       }
     }
     requestAnimationFrame(step);
