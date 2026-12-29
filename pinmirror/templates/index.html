@@ -4,16 +4,16 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PinMirror</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='2.0') }}" />
 </head>
 <body>
   <canvas id="neuronCanvas" aria-hidden="true"></canvas>
 
-  <!-- HOME: Only Neuron Background + 2 Clean Circular Buttons -->
+  <!-- HOME -->
   <main id="homeView" class="view active">
     <div class="home-inner">
       <h1 class="brand">PinMirror</h1>
-      <p class="subtitle">Simple 4-digit PIN screen mirroring</p>
+      <p class="subtitle">Simple 4-digit PIN screen &amp; audio mirroring</p>
 
       <div class="circle-pair">
         <button id="btnMirror" class="circle-btn circle-cyan" type="button" aria-label="Mirror Screen">
@@ -41,11 +41,11 @@
     </div>
   </main>
 
-  <!-- MIRROR VIEW (MacBook / Laptop Sender) -->
+  <!-- MIRROR VIEW (Laptop / MacBook Sender) -->
   <section id="mirrorView" class="view">
     <button class="back-btn" data-back="home" type="button">← Back</button>
 
-    <div class="glass-card" id="mirrorPinCard">
+    <div class="glass-card">
       <h2>Enter Board PIN</h2>
 
       <div id="desktopOnlyMsg" class="notice hidden">
@@ -62,11 +62,13 @@
 
         <p id="mirrorStatus" class="status-text">Type the 4-digit PIN shown on the board</p>
 
-        <div class="pill-row">
-          <button type="button" class="pill active" data-quality="slides">Slides</button>
-          <button type="button" class="pill" data-quality="video">Video</button>
-          <button type="button" id="btnAudioOpt" class="pill" title="Include tab audio if supported">Audio Off</button>
+        <div class="pill-row" role="group" aria-label="Resolution">
+          <button type="button" class="pill" data-quality="720p">720p</button>
+          <button type="button" class="pill active" data-quality="1080p">1080p</button>
+          <button type="button" class="pill" data-quality="4k">4K</button>
         </div>
+
+        <p id="shareHint" class="mini-hint">Audio is ON by default — tick "Share audio" in the popup.</p>
 
         <button id="btnStartShare" class="action-circle hidden" type="button">
           Share Screen
@@ -78,11 +80,15 @@
           <span class="live-dot"></span>
           <span>Live</span>
         </div>
-        <p class="status-text">Your screen is mirrored on the board</p>
-        <div class="pill-row">
-          <button type="button" class="pill active" data-quality="slides">Slides</button>
-          <button type="button" class="pill" data-quality="video">Video</button>
+        <p class="status-text">Screen is mirroring smoothly to the board</p>
+        <div id="senderAudioBadge" class="audio-badge on">Audio On</div>
+
+        <div class="pill-row" role="group" aria-label="Live Resolution">
+          <button type="button" class="pill" data-quality="720p">720p</button>
+          <button type="button" class="pill active" data-quality="1080p">1080p</button>
+          <button type="button" class="pill" data-quality="4k">4K</button>
         </div>
+
         <button id="btnSenderStop" class="stop-circle" type="button">Stop</button>
       </div>
     </div>
@@ -117,47 +123,58 @@
 
   <!-- FULLSCREEN LIVE BOARD VIEW -->
   <section id="liveView" class="live-view hidden">
-    <div id="signalDot" class="signal-dot green" title="Connection status"></div>
+    <div id="statsHud" class="stats-hud">
+      <span id="statsText">Connecting…</span>
+      <span id="signalDot" class="signal-dot green" title="Connection status"></span>
+    </div>
+
+    <button id="unlockAudioBtn" class="unlock-audio-btn hidden" type="button">
+      🔊 Tap to enable sound
+    </button>
+
+    <div id="boardToast" class="board-toast hidden"></div>
 
     <div id="zoomStage" class="zoom-stage">
-      <video id="remoteVideo" autoplay playsinline muted></video>
+      <!-- Unmuted by default so receiver hears video/presentation sound automatically -->
+      <video id="remoteVideo" autoplay playsinline></video>
       <canvas id="freezeCanvas" class="overlay-canvas hidden"></canvas>
       <canvas id="drawCanvas" class="overlay-canvas"></canvas>
       <canvas id="laserCanvas" class="overlay-canvas"></canvas>
     </div>
 
     <div id="blackoutLayer" class="blackout-layer hidden">
-      <span>Screen paused — tap eye icon to resume</span>
+      <span>Screen paused — tap screen or press B to resume</span>
     </div>
 
-    <!-- Draw color picker (shows only in Draw mode) -->
+    <!-- Draw color picker -->
     <div id="drawBar" class="draw-bar hidden">
       <button class="color-dot active" data-color="#22d3ee" style="background:#22d3ee" type="button" aria-label="Cyan"></button>
       <button class="color-dot" data-color="#facc15" style="background:#facc15" type="button" aria-label="Yellow"></button>
       <button class="color-dot" data-color="#fb7185" style="background:#fb7185" type="button" aria-label="Red"></button>
+      <button id="btnUndoDraw" class="mini-pill" type="button">Undo</button>
       <button id="btnClearDraw" class="mini-pill" type="button">Clear</button>
     </div>
 
-    <!-- Collapsible Floating Circular Toolbar -->
-    <div class="fab-wrap">
+    <!-- Bottom-right Always-Visible Mute + Collapsible Toolbar -->
+    <div id="boardControls" class="board-controls">
       <div id="fabMenu" class="fab-menu hidden">
-        <button id="toolFreeze" class="tool-btn" type="button" title="Freeze Frame">⏸</button>
-        <button id="toolLaser" class="tool-btn" type="button" title="Laser Pointer">✦</button>
-        <button id="toolDraw" class="tool-btn" type="button" title="Draw">✎</button>
+        <button id="toolFreeze" class="tool-btn" type="button" title="Freeze Frame (F)">⏸</button>
+        <button id="toolLaser" class="tool-btn" type="button" title="Laser Pointer (L)">✦</button>
+        <button id="toolDraw" class="tool-btn" type="button" title="Draw (D)">✎</button>
         <button id="toolZoomOut" class="tool-btn" type="button" title="Zoom Out">−</button>
         <button id="toolZoomIn" class="tool-btn" type="button" title="Zoom In">+</button>
-        <button id="toolBlackout" class="tool-btn" type="button" title="Blackout">◉</button>
-        <button id="toolMute" class="tool-btn" type="button" title="Unmute Audio">🔇</button>
+        <button id="toolBlackout" class="tool-btn" type="button" title="Blackout (B)">◉</button>
         <button id="toolFullscreen" class="tool-btn" type="button" title="Fullscreen">⛶</button>
         <button id="toolStop" class="tool-btn danger" type="button" title="Stop">✕</button>
       </div>
+      <button id="btnQuickMute" class="quick-mute-btn" type="button" title="Mute / Unmute (M)" aria-label="Mute or Unmute">🔊</button>
       <button id="fabToggle" class="fab-toggle" type="button" aria-label="Tools" title="Tools">☰</button>
     </div>
   </section>
 
   <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
-  <script src="{{ url_for('static', filename='neurons.js') }}"></script>
-  <script src="{{ url_for('static', filename='app.js') }}"></script>
+  <script src="{{ url_for('static', filename='neurons.js', v='2.0') }}"></script>
+  <script src="{{ url_for('static', filename='app.js', v='2.0') }}"></script>
 </body>
 </html>
