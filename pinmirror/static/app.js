@@ -1,36 +1,47 @@
 (() => {
-  const socket = io();
+  const SESSION_KEY = "pinmirror_session_v3";
+  const socket = io({ reconnection: true, reconnectionAttempts: Infinity, reconnectionDelay: 1000, reconnectionDelayMax: 4000 });
+
   const ICE_CONFIG = {
     iceServers: [
       { urls: "stun:stun.l.google.com:19302" },
       { urls: "stun:stun1.l.google.com:19302" },
+      { urls: "stun:stun2.l.google.com:19302" },
     ],
     bundlePolicy: "max-bundle",
     iceCandidatePoolSize: 2,
   };
 
-  const QUALITY_PRESETS = {
-    "720p":  { width: 1280, height: 720,  fps: 60, bitrate: 4000000,  label: "720p" },
-    "1080p": { width: 1920, height: 1080, fps: 60, bitrate: 8500000,  label: "1080p" },
-    "4k":    { width: 3840, height: 2160, fps: 60, bitrate: 18000000, label: "4K" },
-  };
+  // Adaptive quality ladder (prefers >= 720p; 480p only for rare severe network drops)
+  const ABR_TIERS = [
+    { name: "480p", targetH: 480,  fps: 24, maxBitrate: 1100000 },
+    { name: "720p", targetH: 720,  fps: 45, maxBitrate: 2800000 },
+    { name: "1080p", targetH: 1080, fps: 60, maxBitrate: 6000000 },
+    { name: "4K",   targetH: 2160, fps: 60, maxBitrate: 14000000 },
+  ];
 
   // Views
   const homeView = document.getElementById("homeView");
   const mirrorView = document.getElementById("mirrorView");
   const receiveView = document.getElementById("receiveView");
   const liveView = document.getElementById("liveView");
+  const thankYouView = document.getElementById("thankYouView");
 
   // Mirror DOM
+  const mirrorBackBtn = document.getElementById("mirrorBackBtn");
+  const mirrorLogoutBtn = document.getElementById("mirrorLogoutBtn");
   const desktopOnlyMsg = document.getElementById("desktopOnlyMsg");
+  const mirrorPinControls = document.getElementById("mirrorPinControls");
   const mirrorPinSection = document.getElementById("mirrorPinSection");
   const mirrorLiveSection = document.getElementById("mirrorLiveSection");
   const pinBoxesWrap = document.getElementById("pinBoxes");
   const pinInputs = Array.from(document.querySelectorAll(".pin-box"));
   const mirrorStatus = document.getElementById("mirrorStatus");
+  const senderLiveMsg = document.getElementById("senderLiveMsg");
+  const senderAutoBadge = document.getElementById("senderAutoBadge");
   const senderAudioBadge = document.getElementById("senderAudioBadge");
   const btnStartShare = document.getElementById("btnStartShare");
-  const btnSenderStop = document.getElementById("btnSenderStop");
+  const btnResumeShare = document.getElementById("btnResumeShare");
 
   // Receive DOM
   const boardPin = document.getElementById("boardPin");
@@ -41,11 +52,13 @@
   const boardWaitStatus = document.getElementById("boardWaitStatus");
 
   // Live Board DOM
+  const boardLogoutBtn = document.getElementById("boardLogoutBtn");
   const zoomStage = document.getElementById("zoomStage");
   const remoteVideo = document.getElementById("remoteVideo");
   const freezeCanvas = document.getElementById("freezeCanvas");
   const drawCanvas = document.getElementById("drawCanvas");
   const laserCanvas = document.getElementById("laserCanvas");
+  const eraserCursor = document.getElementById("eraserCursor");
   const blackoutLayer = document.getElementById("blackoutLayer");
   const statsHud = document.getElementById("statsHud");
   const statsText = document.getElementById("statsText");
@@ -56,13 +69,31 @@
   const btnQuickMute = document.getElementById("btnQuickMute");
   const fabToggle = document.getElementById("fabToggle");
   const fabMenu = document.getElementById("fabMenu");
-  const drawBar = document.getElementById("drawBar");
+
+  // Tool Drawers DOM
+  const penDrawer = document.getElementById("penDrawer");
+  const eraserDrawer = document.getElementById("eraserDrawer");
+  const laserDrawer = document.getElementById("laserDrawer");
+  const penSizeSlider = document.getElementById("penSizeSlider");
+  const penPreviewDot = document.getElementById("penPreviewDot");
+  const penSizeVal = document.getElementById("penSizeVal");
+  const penCustomColor = document.getElementById("penCustomColor");
+  const btnHighlighter = document.getElementById("btnHighlighter");
+  const eraserSizeSlider = document.getElementById("eraserSizeSlider");
+  const eraserPreviewDot = document.getElementById("eraserPreviewDot");
+  const eraserSizeVal = document.getElementById("eraserSizeVal");
+
+  // Modal & Thank You DOM
+  const logoutModal = document.getElementById("logoutModal");
+  const btnLogoutCancel = document.getElementById("btnLogoutCancel");
+  const btnLogoutConfirm = document.getElementById("btnLogoutConfirm");
+  const btnBackHome = document.getElementById("btnBackHome");
 
   const RING_CIRCUMFERENCE = 2 * Math.PI * 114;
 
   // App state
   let currentRole = null; // "sender" | "receiver" | null
-  let selectedQuality = "1080p";
+  let activeSession = null; // { room_id, role, token }
   let senderStream = null;
   let senderHasAudio = false;
   let pc = null;
@@ -72,9 +103,20 @@
   let pinAccepted = false;
   let cooldownTimer = null;
 
+  // ABR state (sender)
+  let abrInterval = null;
+  let currentTierIdx = 1; // start smoothly at 720p (fast visible first frame!)
+  let goodStreak = 0;
+  let badStreak = 0;
+  let severeBadStreak = 0;
+  let prevPacketsLost = null;
+  let prevPacketsSent = null;
+
   // Receiver state
   let timerInterval = null;
   let statsInterval = null;
+  let blankWatchdog = null;
+  let blankRetries = 0;
   let idleTimer = null;
   let toastTimer = null;
   let currentExpiresAt = 0;
@@ -82,13 +124,18 @@
   let clockOffset = 0;
   let timerPaused = false;
   let wakeLock = null;
-  let userMuted = false; // Receiver audio ON by default
+  let userMuted = false;
 
   // Board tools state
   let isFrozen = false;
   let isBlackout = false;
-  let activeTool = "none"; // "none" | "laser" | "draw"
-  let drawColor = "#22d3ee";
+  let activeTool = "none"; // "none" | "laser" | "draw" | "eraser"
+  let penColor = "#22d3ee";
+  let penSize = 4;
+  let isHighlighter = false;
+  let eraserSize = 28;
+  let laserColor = "#ff3b5c";
+  let laserRadius = 48;
   let drawHistory = [];
   let isPointerDown = false;
   let zoomScale = 1;
@@ -97,14 +144,38 @@
   let panStartX = 0;
   let panStartY = 0;
   let lastDrawPoint = null;
-  let laserTrail = [];
+  let lastLaserPoint = null;
+  let laserDotPos = null;
+  let laserDotLife = 0;
+  let focusPulses = []; // { x, y, r, color, age, duration }
   let laserNeedsClear = false;
 
   const drawCtx = drawCanvas.getContext("2d");
   const laserCtx = laserCanvas.getContext("2d");
 
+  // ---------- SESSION PERSISTENCE (Screen sleep safe, per-tab isolated) ----------
+  function saveSession(obj) {
+    activeSession = obj;
+    try { sessionStorage.setItem(SESSION_KEY, JSON.stringify(obj)); } catch (_) {}
+  }
+
+  function loadSession() {
+    try {
+      const raw = sessionStorage.getItem(SESSION_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function clearSession() {
+    activeSession = null;
+    try { sessionStorage.removeItem(SESSION_KEY); } catch (_) {}
+  }
+
+  // ---------- VIEWS & HELPERS ----------
   function setView(name) {
-    [homeView, mirrorView, receiveView].forEach((v) => v.classList.remove("active"));
+    [homeView, mirrorView, receiveView, thankYouView].forEach((v) => v.classList.remove("active"));
     liveView.classList.add("hidden");
     window.neuronPaused = false;
     document.title = name === "live" ? "Live • PinMirror" : "PinMirror";
@@ -112,6 +183,10 @@
     if (name === "home") homeView.classList.add("active");
     if (name === "mirror") mirrorView.classList.add("active");
     if (name === "receive") receiveView.classList.add("active");
+    if (name === "thanks") {
+      thankYouView.classList.add("active");
+      setTimeout(() => window.triggerNeuronBurst?.(), 80);
+    }
     if (name === "live") {
       liveView.classList.remove("hidden");
       window.neuronPaused = true;
@@ -133,13 +208,14 @@
     boardToast.textContent = text;
     boardToast.classList.remove("hidden");
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      boardToast.classList.add("hidden");
-    }, ms);
+    toastTimer = setTimeout(() => boardToast.classList.add("hidden"), ms);
   }
 
   function resetPinBoxes() {
-    pinInputs.forEach((inp) => (inp.value = ""));
+    pinInputs.forEach((inp) => {
+      inp.value = "";
+      inp.classList.remove("filled");
+    });
     pinInputs[0].focus();
   }
 
@@ -153,6 +229,18 @@
     pinBoxesWrap.classList.add("shake");
   }
 
+  function stopABR() {
+    if (abrInterval) {
+      clearInterval(abrInterval);
+      abrInterval = null;
+    }
+    prevPacketsLost = null;
+    prevPacketsSent = null;
+    goodStreak = 0;
+    badStreak = 0;
+    severeBadStreak = 0;
+  }
+
   function stopStatsMonitor() {
     if (statsInterval) {
       clearInterval(statsInterval);
@@ -160,8 +248,17 @@
     }
   }
 
-  function cleanupPeer() {
+  function clearBlankWatchdog() {
+    if (blankWatchdog) {
+      clearTimeout(blankWatchdog);
+      blankWatchdog = null;
+    }
+  }
+
+  function cleanupPeer(clearQueue = true) {
+    stopABR();
     stopStatsMonitor();
+    clearBlankWatchdog();
     if (pc) {
       pc.onicecandidate = null;
       pc.ontrack = null;
@@ -171,7 +268,7 @@
     }
     videoSender = null;
     audioSender = null;
-    pendingCandidates = [];
+    if (clearQueue) pendingCandidates = [];
   }
 
   function cleanupSenderStream() {
@@ -203,32 +300,57 @@
     } catch (_) {}
   }
 
+  // Re-acquire WakeLock & recover dropped links right after screen wakes up
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    if (currentRole === "receiver" || (currentRole === "sender" && activeSession)) {
+      requestWakeLock();
+    }
+    if (!socket.connected) socket.connect();
+
+    // Sender awake recovery: if stream died during sleep but session still paired -> show Resume Share (NO PIN!)
+    if (currentRole === "sender" && activeSession) {
+      const vTrack = senderStream ? senderStream.getVideoTracks()[0] : null;
+      if (!vTrack || vTrack.readyState === "ended") {
+        btnResumeShare.classList.remove("hidden");
+        senderLiveMsg.textContent = "Screen woke up — tap Resume Share (no PIN needed)";
+        senderLiveMsg.className = "status-text warn";
+      } else if (pc && (pc.iceConnectionState === "disconnected" || pc.iceConnectionState === "failed")) {
+        renegotiateOffer(true);
+      }
+    }
+  });
+
   function resetSenderUI() {
-    cleanupPeer();
+    cleanupPeer(true);
     cleanupSenderStream();
     pinAccepted = false;
     btnStartShare.classList.add("hidden");
+    btnResumeShare.classList.add("hidden");
     mirrorLiveSection.classList.add("hidden");
     mirrorPinSection.classList.remove("hidden");
+    mirrorBackBtn.classList.remove("hidden");
+    mirrorLogoutBtn.classList.add("hidden");
     resetPinBoxes();
     setMirrorStatus("Type the 4-digit PIN shown on the board");
   }
 
   function updateMuteButton() {
-    const effectivelyMuted = remoteVideo.muted;
-    btnQuickMute.textContent = effectivelyMuted ? "🔇" : "🔊";
-    btnQuickMute.classList.toggle("muted", effectivelyMuted);
-    btnQuickMute.title = effectivelyMuted ? "Unmute (M)" : "Mute (M)";
+    const muted = remoteVideo.muted;
+    btnQuickMute.textContent = muted ? "🔇" : "🔊";
+    btnQuickMute.classList.toggle("muted", muted);
+    btnQuickMute.title = muted ? "Unmute (M)" : "Mute (M)";
   }
 
   function resetBoardLiveUI() {
-    cleanupPeer();
+    cleanupPeer(true);
     if (idleTimer) clearTimeout(idleTimer);
     if (toastTimer) clearTimeout(toastTimer);
     remoteVideo.srcObject = null;
     userMuted = false;
     remoteVideo.muted = false;
     senderHasAudio = false;
+    blankRetries = 0;
     unlockAudioBtn.classList.add("hidden");
     boardToast.classList.add("hidden");
     isFrozen = false;
@@ -236,18 +358,21 @@
     freezeCanvas.classList.add("hidden");
     remoteVideo.style.visibility = "visible";
     blackoutLayer.classList.add("hidden");
+    eraserCursor.classList.add("hidden");
     activeTool = "none";
     zoomScale = 1;
     panX = 0;
     panY = 0;
     applyZoomTransform();
     clearDrawCanvas();
-    laserTrail = [];
-    drawBar.classList.add("hidden");
+    focusPulses = [];
+    laserDotPos = null;
+    laserDotLife = 0;
     fabMenu.classList.add("hidden");
     boardControls.classList.remove("dimmed");
     statsHud.classList.remove("dimmed");
-    statsText.textContent = "Connecting…";
+    boardLogoutBtn.classList.remove("dimmed");
+    statsText.textContent = "Auto • Connecting…";
     updateMuteButton();
     updateToolButtons();
     setSignal("green");
@@ -260,41 +385,41 @@
   function wakeBoardHUD() {
     boardControls.classList.remove("dimmed");
     statsHud.classList.remove("dimmed");
+    boardLogoutBtn.classList.remove("dimmed");
     if (idleTimer) clearTimeout(idleTimer);
     if (!liveView.classList.contains("hidden") && fabMenu.classList.contains("hidden") && activeTool === "none") {
       idleTimer = setTimeout(() => {
         if (!liveView.classList.contains("hidden") && fabMenu.classList.contains("hidden") && activeTool === "none") {
           boardControls.classList.add("dimmed");
           statsHud.classList.add("dimmed");
+          boardLogoutBtn.classList.add("dimmed");
         }
       }, 5000);
     }
   }
 
-  // Quality tuning (720p / 1080p / 4K @ smooth 60 FPS target)
-  async function applySenderEncoding(mode) {
-    const preset = QUALITY_PRESETS[mode] || QUALITY_PRESETS["1080p"];
-    if (senderStream) {
-      const vTrack = senderStream.getVideoTracks()[0];
-      if (vTrack) {
-        if ("contentHint" in vTrack) vTrack.contentHint = "motion";
-        try {
-          await vTrack.applyConstraints({
-            width: { ideal: preset.width, max: preset.width },
-            height: { ideal: preset.height, max: preset.height },
-            frameRate: { ideal: preset.fps, max: 60 },
-          });
-        } catch (_) {}
-      }
-    }
+  // ---------- ADAPTIVE QUALITY ENGINE (480p / 720p / 1080p / 4K) ----------
+  function getMaxTierForSource() {
+    const vTrack = senderStream ? senderStream.getVideoTracks()[0] : null;
+    const h = vTrack?.getSettings?.().height || 1080;
+    if (h >= 1500) return 3; // 4K allowed on Retina / QHD+ / 4K displays
+    if (h >= 900) return 2;  // 1080p max
+    return 1;                // 720p max (no upscaling)
+  }
+
+  async function applyTierEncoding(tierIdx) {
+    const tier = ABR_TIERS[tierIdx] || ABR_TIERS[1];
+    const vTrack = senderStream ? senderStream.getVideoTracks()[0] : null;
+    const srcH = vTrack?.getSettings?.().height || 1080;
+    const scaleDown = Math.max(1, srcH / tier.targetH);
 
     if (videoSender) {
       try {
         const params = videoSender.getParameters();
         if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-        params.encodings[0].maxBitrate = preset.bitrate;
-        params.encodings[0].maxFramerate = preset.fps;
-        params.encodings[0].scaleResolutionDownBy = 1;
+        params.encodings[0].maxBitrate = tier.maxBitrate;
+        params.encodings[0].maxFramerate = tier.fps;
+        params.encodings[0].scaleResolutionDownBy = +scaleDown.toFixed(2);
         if ("networkPriority" in params.encodings[0]) {
           params.encodings[0].networkPriority = "high";
         }
@@ -311,36 +436,118 @@
         await audioSender.setParameters(aParams);
       } catch (_) {}
     }
+
+    senderAutoBadge.textContent = `Auto • ${tier.name}`;
+    socket.emit("stream_meta", { has_audio: senderHasAudio, quality: `Auto ${tier.name}` });
   }
 
-  function selectQuality(mode) {
-    selectedQuality = mode;
-    document.querySelectorAll("[data-quality]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.quality === mode);
-    });
-    if (senderStream) {
-      applySenderEncoding(mode);
-      socket.emit("stream_meta", {
-        has_audio: senderHasAudio,
-        quality: QUALITY_PRESETS[mode].label,
-      });
-    }
+  function startABR() {
+    stopABR();
+    // Safe crisp bootstrap at 720p so first frame ALWAYS appears fast (no black 4K stall!)
+    currentTierIdx = Math.min(1, getMaxTierForSource());
+    applyTierEncoding(currentTierIdx);
+
+    abrInterval = setInterval(async () => {
+      if (!pc || !videoSender || pc.iceConnectionState === "closed") return;
+      try {
+        const stats = await pc.getStats();
+        let rttMs = null;
+        let outBitrate = null;
+        let packetsLost = null;
+        let packetsSent = null;
+
+        stats.forEach((r) => {
+          if (r.type === "candidate-pair" && r.state === "succeeded" && r.nominated) {
+            if (typeof r.currentRoundTripTime === "number") rttMs = r.currentRoundTripTime * 1000;
+            if (typeof r.availableOutgoingBitrate === "number") outBitrate = r.availableOutgoingBitrate;
+          }
+          if (r.type === "outbound-rtp" && r.kind === "video") {
+            if (typeof r.packetsSent === "number") packetsSent = r.packetsSent;
+          }
+          if (r.type === "remote-inbound-rtp" && r.kind === "video") {
+            if (typeof r.roundTripTime === "number" && rttMs === null) rttMs = r.roundTripTime * 1000;
+            if (typeof r.packetsLost === "number") packetsLost = r.packetsLost;
+          }
+        });
+
+        let lossPct = 0;
+        if (packetsLost !== null && packetsSent !== null && prevPacketsLost !== null && prevPacketsSent !== null) {
+          const dSent = packetsSent - prevPacketsSent;
+          const dLost = Math.max(0, packetsLost - prevPacketsLost);
+          if (dSent > 0) lossPct = (dLost / dSent) * 100;
+        }
+        prevPacketsLost = packetsLost;
+        prevPacketsSent = packetsSent;
+
+        const maxTier = getMaxTierForSource();
+        const curr = ABR_TIERS[currentTierIdx];
+
+        const severeBad =
+          (rttMs !== null && rttMs > 360) ||
+          lossPct > 10 ||
+          (outBitrate !== null && outBitrate < 1100000);
+
+        const mildBad =
+          (rttMs !== null && rttMs > 190) ||
+          lossPct > 4 ||
+          (outBitrate !== null && outBitrate < curr.maxBitrate * 0.68);
+
+        const nextTier = ABR_TIERS[Math.min(maxTier, currentTierIdx + 1)];
+        const strongGood =
+          (rttMs === null || rttMs < (nextTier.name === "4K" ? 65 : 105)) &&
+          lossPct < 1.5 &&
+          (outBitrate === null || outBitrate > nextTier.maxBitrate * 1.15);
+
+        if (severeBad && currentTierIdx === 1) {
+          // Only drop from 720p -> 480p after ~10s of rare severe network issues
+          severeBadStreak++;
+          goodStreak = 0;
+          if (severeBadStreak >= 4) {
+            currentTierIdx = 0;
+            severeBadStreak = 0;
+            applyTierEncoding(currentTierIdx);
+          }
+        } else if (mildBad && currentTierIdx > 1) {
+          // Step down smoothly from 4K -> 1080p -> 720p
+          badStreak++;
+          goodStreak = 0;
+          severeBadStreak = 0;
+          if (badStreak >= 2) {
+            currentTierIdx--;
+            badStreak = 0;
+            applyTierEncoding(currentTierIdx);
+          }
+        } else if (strongGood && currentTierIdx < maxTier) {
+          goodStreak++;
+          badStreak = 0;
+          severeBadStreak = 0;
+          // Jump back quickly from 480p -> 720p; climb 720p -> 1080p -> 4K smoothly
+          const needed = currentTierIdx === 0 ? 2 : 2;
+          if (goodStreak >= needed) {
+            currentTierIdx++;
+            goodStreak = 0;
+            applyTierEncoding(currentTierIdx);
+          }
+        } else {
+          goodStreak = 0;
+          badStreak = 0;
+          severeBadStreak = 0;
+        }
+      } catch (_) {}
+    }, 2500);
   }
 
-  document.querySelectorAll("[data-quality]").forEach((btn) => {
-    btn.addEventListener("click", () => selectQuality(btn.dataset.quality));
-  });
-
-  // HOME NAVIGATION
+  // ---------- HOME NAVIGATION ----------
   document.getElementById("btnMirror").addEventListener("click", () => {
     currentRole = "sender";
     setView("mirror");
     if (!supportsDesktopScreenShare()) {
       desktopOnlyMsg.classList.remove("hidden");
-      mirrorPinSection.classList.add("hidden");
+      mirrorPinControls.classList.add("hidden");
       return;
     }
     desktopOnlyMsg.classList.add("hidden");
+    mirrorPinControls.classList.remove("hidden");
     resetSenderUI();
   });
 
@@ -358,10 +565,12 @@
         stopTimer();
         resetBoardLiveUI();
         releaseWakeLock();
+        clearSession();
         socket.emit("receiver_close");
       } else if (currentRole === "sender") {
         if (senderStream) socket.emit("stop_session");
         else if (pinAccepted) socket.emit("sender_cancel");
+        clearSession();
         resetSenderUI();
       }
       currentRole = null;
@@ -369,10 +578,47 @@
     });
   });
 
-  // 4-DIGIT PIN INPUT (Auto-submit on 4th digit)
+  // ---------- LOGOUT CONFIRMATION POPUP + THANK YOU SCREEN ----------
+  function openLogoutModal() {
+    logoutModal.classList.remove("hidden");
+  }
+
+  function closeLogoutModal() {
+    logoutModal.classList.add("hidden");
+  }
+
+  boardLogoutBtn.addEventListener("click", openLogoutModal);
+  mirrorLogoutBtn.addEventListener("click", openLogoutModal);
+  btnLogoutCancel.addEventListener("click", closeLogoutModal);
+  logoutModal.addEventListener("click", (e) => {
+    if (e.target === logoutModal) closeLogoutModal();
+  });
+
+  btnLogoutConfirm.addEventListener("click", () => {
+    closeLogoutModal();
+    socket.emit("stop_session");
+    if (currentRole === "receiver") {
+      stopTimer();
+      resetBoardLiveUI();
+      socket.emit("receiver_close");
+    } else if (currentRole === "sender") {
+      resetSenderUI();
+    }
+    releaseWakeLock();
+    clearSession();
+    currentRole = null;
+    setView("thanks");
+  });
+
+  btnBackHome.addEventListener("click", () => {
+    setView("home");
+  });
+
+  // ---------- 4-DIGIT PIN INPUT ----------
   pinInputs.forEach((input, idx) => {
     input.addEventListener("input", () => {
       input.value = input.value.replace(/\D/g, "").slice(0, 1);
+      input.classList.toggle("filled", !!input.value);
       if (input.value && idx < 3) pinInputs[idx + 1].focus();
       const val = getPinValue();
       if (val.length === 4) submitPin(val);
@@ -381,6 +627,7 @@
     input.addEventListener("keydown", (e) => {
       if (e.key === "Backspace" && !input.value && idx > 0) {
         pinInputs[idx - 1].value = "";
+        pinInputs[idx - 1].classList.remove("filled");
         pinInputs[idx - 1].focus();
       }
     });
@@ -388,7 +635,12 @@
     input.addEventListener("paste", (e) => {
       e.preventDefault();
       const text = (e.clipboardData.getData("text") || "").replace(/\D/g, "").slice(0, 4);
-      text.split("").forEach((ch, i) => { if (pinInputs[i]) pinInputs[i].value = ch; });
+      text.split("").forEach((ch, i) => {
+        if (pinInputs[i]) {
+          pinInputs[i].value = ch;
+          pinInputs[i].classList.add("filled");
+        }
+      });
       if (text.length === 4) {
         pinInputs[3].focus();
         submitPin(text);
@@ -421,13 +673,13 @@
     }, 1000);
   }
 
-  // SCREEN + AUDIO CAPTURE (Sender)
-  async function captureScreenWithAudio(preset) {
+  // ---------- SCREEN + AUDIO CAPTURE (Fixed for Entire Screen!) ----------
+  async function captureScreenWithAudio() {
+    // No rigid max width/height so macOS Retina "Entire Screen" never stalls or turns black
     const richConstraints = {
       video: {
-        width: { ideal: preset.width, max: preset.width },
-        height: { ideal: preset.height, max: preset.height },
-        frameRate: { ideal: preset.fps, max: 60 },
+        frameRate: { ideal: 60 },
+        cursor: "always",
       },
       audio: {
         echoCancellation: false,
@@ -437,69 +689,26 @@
         sampleRate: { ideal: 48000 },
       },
       systemAudio: "include",
-      selfBrowserSurface: "exclude",
       surfaceSwitching: "include",
     };
 
     try {
       return await navigator.mediaDevices.getDisplayMedia(richConstraints);
     } catch (err) {
-      // Do not retry if user denied permission or cancelled dialog
-      if (err.name === "NotAllowedError" || err.name === "AbortError") {
-        throw err;
-      }
-      // Fallback for browsers rejecting advanced audio/display hints
+      if (err.name === "NotAllowedError" || err.name === "AbortError") throw err;
       return await navigator.mediaDevices.getDisplayMedia({
-        video: {
-          width: { ideal: preset.width },
-          height: { ideal: preset.height },
-          frameRate: { ideal: preset.fps },
-        },
+        video: true,
         audio: true,
       });
     }
   }
 
-  async function tryStartShare(autoTriggered = false) {
-    const startMs = Date.now();
-    const preset = QUALITY_PRESETS[selectedQuality] || QUALITY_PRESETS["1080p"];
-    try {
-      senderStream = await captureScreenWithAudio(preset);
-    } catch (err) {
-      const elapsed = Date.now() - startMs;
-      if (autoTriggered && err.name !== "AbortError" && elapsed < 600) {
-        btnStartShare.classList.remove("hidden");
-        setMirrorStatus("PIN matched! Click once to choose your screen.", "ok");
-        return;
-      }
-      socket.emit("sender_cancel");
-      resetSenderUI();
-      setMirrorStatus("Screen sharing cancelled.", "error");
-      return;
-    }
+  async function buildAndSendOffer(iceRestart = false) {
+    if (!senderStream) return;
+    const keepQueue = pendingCandidates.slice();
+    cleanupPeer(false);
+    pendingCandidates = iceRestart ? [] : keepQueue;
 
-    btnStartShare.classList.add("hidden");
-    const vTrack = senderStream.getVideoTracks()[0];
-    const audioTracks = senderStream.getAudioTracks();
-    senderHasAudio = audioTracks.length > 0;
-
-    if (senderHasAudio) {
-      senderAudioBadge.textContent = "Audio On";
-      senderAudioBadge.className = "audio-badge on";
-    } else {
-      senderAudioBadge.textContent = "No audio ticked in popup";
-      senderAudioBadge.className = "audio-badge off";
-    }
-
-    if (vTrack) {
-      if ("contentHint" in vTrack) vTrack.contentHint = "motion";
-      vTrack.onended = () => {
-        socket.emit("stop_session");
-        resetSenderUI();
-      };
-    }
-
-    cleanupPeer();
     pc = new RTCPeerConnection(ICE_CONFIG);
 
     senderStream.getTracks().forEach((track) => {
@@ -513,41 +722,108 @@
     };
 
     pc.oniceconnectionstatechange = () => {
-      if (pc && (pc.iceConnectionState === "failed" || pc.iceConnectionState === "closed")) {
-        socket.emit("stop_session");
-        resetSenderUI();
-        setMirrorStatus("Connection lost. Enter the new PIN.", "error");
+      if (!pc) return;
+      const st = pc.iceConnectionState;
+      if (st === "connected" || st === "completed") {
+        senderLiveMsg.textContent = "Streaming smoothly to the board";
+        senderLiveMsg.className = "status-text ok";
+      } else if (st === "disconnected") {
+        senderLiveMsg.textContent = "Network blip — holding connection…";
+        senderLiveMsg.className = "status-text warn";
+      } else if (st === "failed") {
+        senderLiveMsg.textContent = "Reconnecting stream…";
+        senderLiveMsg.className = "status-text warn";
+        renegotiateOffer(true);
       }
     };
 
-    const offer = await pc.createOffer();
+    const offer = await pc.createOffer({ iceRestart });
     await pc.setLocalDescription(offer);
-    socket.emit("stream_meta", {
-      has_audio: senderHasAudio,
-      quality: preset.label,
-    });
+    socket.emit("stream_meta", { has_audio: senderHasAudio, quality: `Auto ${ABR_TIERS[currentTierIdx].name}` });
     socket.emit("webrtc_offer", { sdp: pc.localDescription });
+  }
+
+  async function renegotiateOffer(iceRestart = true) {
+    if (!senderStream) {
+      btnResumeShare.classList.remove("hidden");
+      senderLiveMsg.textContent = "Tap Resume Share (no PIN needed)";
+      senderLiveMsg.className = "status-text warn";
+      return;
+    }
+    try {
+      await buildAndSendOffer(iceRestart);
+    } catch (_) {}
+  }
+
+  async function tryStartShare(autoTriggered = false, isResume = false) {
+    const startMs = Date.now();
+    try {
+      senderStream = await captureScreenWithAudio();
+    } catch (err) {
+      const elapsed = Date.now() - startMs;
+      if (autoTriggered && err.name !== "AbortError" && elapsed < 600) {
+        btnStartShare.classList.remove("hidden");
+        setMirrorStatus("PIN matched! Click once to choose your screen.", "ok");
+        return;
+      }
+      if (!isResume) {
+        socket.emit("sender_cancel");
+        clearSession();
+        resetSenderUI();
+        setMirrorStatus("Screen sharing cancelled.", "error");
+      }
+      return;
+    }
+
+    btnStartShare.classList.add("hidden");
+    btnResumeShare.classList.add("hidden");
+    requestWakeLock();
+
+    const vTrack = senderStream.getVideoTracks()[0];
+    senderHasAudio = senderStream.getAudioTracks().length > 0;
+
+    senderAudioBadge.textContent = senderHasAudio ? "Audio On" : "No Audio";
+    senderAudioBadge.className = senderHasAudio ? "info-chip chip-green" : "info-chip chip-amber";
+
+    if (vTrack) {
+      if ("contentHint" in vTrack) vTrack.contentHint = "motion";
+      vTrack.onended = () => {
+        // If user clicked browser "Stop sharing" while tab is visible, end session; if screen slept, allow resume
+        if (document.hidden) {
+          btnResumeShare.classList.remove("hidden");
+          senderLiveMsg.textContent = "Screen paused — tap Resume Share";
+          senderLiveMsg.className = "status-text warn";
+        } else {
+          socket.emit("stop_session");
+          clearSession();
+          releaseWakeLock();
+          resetSenderUI();
+        }
+      };
+    }
 
     mirrorPinSection.classList.add("hidden");
     mirrorLiveSection.classList.remove("hidden");
+    mirrorBackBtn.classList.add("hidden");
+    mirrorLogoutBtn.classList.remove("hidden");
+    senderLiveMsg.textContent = "Connecting to board…";
+    senderLiveMsg.className = "status-text";
+
+    await buildAndSendOffer(false);
   }
 
-  btnStartShare.addEventListener("click", () => tryStartShare(false));
+  btnStartShare.addEventListener("click", () => tryStartShare(false, false));
+  btnResumeShare.addEventListener("click", () => tryStartShare(false, true));
 
-  btnSenderStop.addEventListener("click", () => {
-    socket.emit("stop_session");
-    resetSenderUI();
-  });
-
-  // RECEIVER TIMER & QR
+  // ---------- RECEIVER TIMER & QR ----------
   function renderQR(pin) {
     qrBox.innerHTML = "";
     const url = `${window.location.origin}/?mode=mirror&pin=${pin}`;
     if (typeof QRCode !== "undefined") {
       new QRCode(qrBox, {
         text: url,
-        width: 150,
-        height: 150,
+        width: 152,
+        height: 152,
         colorDark: "#0f172a",
         colorLight: "#ffffff",
         correctLevel: QRCode.CorrectLevel.M,
@@ -582,8 +858,7 @@
     if (timerPaused) return;
     const nowServer = Date.now() / 1000 + clockOffset;
     const left = Math.max(0, currentExpiresAt - nowServer);
-    const secs = Math.ceil(left);
-    boardTimer.textContent = `${secs}s`;
+    boardTimer.textContent = `${Math.ceil(left)}s`;
 
     const fraction = Math.min(1, left / currentTTL);
     ringProgress.style.strokeDashoffset = String(RING_CIRCUMFERENCE * (1 - fraction));
@@ -597,7 +872,7 @@
     socket.emit("receiver_refresh_pin");
   });
 
-  // RECEIVER PLAYBACK & LIVE STATS
+  // ---------- RECEIVER PLAYBACK, BLANK WATCHDOG & STATS ----------
   async function startRemotePlayback() {
     remoteVideo.muted = userMuted;
     updateMuteButton();
@@ -605,7 +880,6 @@
       await remoteVideo.play();
       unlockAudioBtn.classList.add("hidden");
     } catch (_) {
-      // Browser blocked unmuted autoplay -> keep video playing muted & show 1-tap audio pill
       remoteVideo.muted = true;
       updateMuteButton();
       try { await remoteVideo.play(); } catch (__) {}
@@ -613,13 +887,36 @@
     }
   }
 
+  remoteVideo.addEventListener("loadedmetadata", () => {
+    if (remoteVideo.videoWidth > 0) {
+      clearBlankWatchdog();
+      blankRetries = 0;
+    }
+    remoteVideo.play().catch(() => {});
+  });
+
+  function startBlankWatchdog() {
+    clearBlankWatchdog();
+    blankWatchdog = setTimeout(() => {
+      if (currentRole !== "receiver" || liveView.classList.contains("hidden")) return;
+      if (remoteVideo.videoWidth === 0) {
+        if (blankRetries < 2) {
+          blankRetries++;
+          showBoardToast("Refreshing video stream…", 2800);
+          socket.emit("request_reoffer");
+          startBlankWatchdog();
+        } else {
+          showBoardToast("Blank screen? Check Mac Screen Recording permission.", 7000);
+        }
+      }
+    }, 5000);
+  }
+
   function toggleBoardMute() {
     userMuted = !remoteVideo.muted;
     remoteVideo.muted = userMuted;
     unlockAudioBtn.classList.add("hidden");
-    if (!userMuted) {
-      remoteVideo.play().catch(() => {});
-    }
+    if (!userMuted) remoteVideo.play().catch(() => {});
     updateMuteButton();
     wakeBoardHUD();
   }
@@ -644,36 +941,43 @@
         let fps = null;
         let rttMs = null;
 
-        stats.forEach((report) => {
-          if (report.type === "inbound-rtp" && report.kind === "video") {
-            if (typeof report.framesPerSecond === "number") fps = Math.round(report.framesPerSecond);
+        stats.forEach((r) => {
+          if (r.type === "inbound-rtp" && r.kind === "video" && typeof r.framesPerSecond === "number") {
+            fps = Math.round(r.framesPerSecond);
           }
-          if (report.type === "candidate-pair" && report.state === "succeeded" && report.nominated) {
-            if (typeof report.currentRoundTripTime === "number") {
-              rttMs = Math.round(report.currentRoundTripTime * 1000);
-            }
+          if (r.type === "candidate-pair" && r.state === "succeeded" && r.nominated && typeof r.currentRoundTripTime === "number") {
+            rttMs = Math.round(r.currentRoundTripTime * 1000);
           }
         });
 
-        const w = remoteVideo.videoWidth;
         const h = remoteVideo.videoHeight;
-        const parts = [];
-        if (w && h) parts.push(`${h >= 2000 ? "4K" : h + "p"}`);
+        const parts = ["Auto"];
+        if (h > 0) parts.push(h >= 1900 ? "4K" : h >= 950 ? "1080p" : h >= 650 ? "720p" : "480p");
         if (fps !== null) parts.push(`${fps} fps`);
         if (rttMs !== null) parts.push(`${rttMs} ms`);
-        statsText.textContent = parts.length ? parts.join(" • ") : "Live";
+        statsText.textContent = parts.join(" • ");
 
         if (rttMs !== null) {
-          if (rttMs < 120) setSignal("green");
-          else if (rttMs < 280) setSignal("yellow");
+          if (rttMs < 130) setSignal("green");
+          else if (rttMs < 290) setSignal("yellow");
           else setSignal("red");
         }
       } catch (_) {}
     }, 2000);
   }
 
-  // SOCKET EVENTS
+  // ---------- SOCKET EVENTS ----------
+  socket.on("connect", () => {
+    const saved = loadSession();
+    if (saved && saved.room_id && saved.role && saved.token && !currentRole) {
+      socket.emit("resume_session", saved);
+    } else if (saved && activeSession && saved.room_id === activeSession.room_id) {
+      socket.emit("resume_session", saved);
+    }
+  });
+
   socket.on("room_created", (data) => {
+    saveSession({ room_id: data.room_id, role: "receiver", token: data.token });
     applyBoardPin(data.pin, data.expires_at, data.server_now, data.ttl);
   });
 
@@ -684,6 +988,7 @@
     applyBoardPin(data.pin, data.expires_at, data.server_now, data.ttl);
     if (data.reason === "cancelled") boardWaitStatus.textContent = "Presenter cancelled — new PIN ready";
     if (data.reason === "join_timeout") boardWaitStatus.textContent = "Join timed out — new PIN ready";
+    if (data.reason === "sender_left") boardWaitStatus.textContent = "Presenter disconnected — new PIN ready";
   });
 
   socket.on("sender_joining", () => {
@@ -692,19 +997,13 @@
     boardWaitStatus.textContent = "Connecting presenter…";
   });
 
-  socket.on("stream_meta", (data) => {
-    if (currentRole !== "receiver" || !data) return;
-    senderHasAudio = !!data.has_audio;
-    if (!senderHasAudio) {
-      showBoardToast("No audio shared — tick 'Share audio' on laptop", 6000);
-    }
-  });
-
-  socket.on("pin_accepted", () => {
+  socket.on("pin_accepted", (data) => {
     if (currentRole !== "sender") return;
     pinAccepted = true;
+    saveSession({ room_id: data.room_id, role: "sender", token: data.token });
+    window.triggerNeuronBurst?.();
     setMirrorStatus("PIN matched! Opening screen picker…", "ok");
-    tryStartShare(true);
+    tryStartShare(true, false);
   });
 
   socket.on("pin_rejected", (data) => {
@@ -718,25 +1017,111 @@
     setMirrorStatus(data.message || "Invalid PIN.", "error");
   });
 
+  socket.on("session_resumed", (data) => {
+    currentRole = data.role;
+    if (data.role === "receiver") {
+      requestWakeLock();
+      if (data.status === "connected") {
+        setView("live");
+        statsText.textContent = data.peer_online ? "Reconnecting…" : "Presenter away…";
+        setSignal("yellow");
+      } else {
+        setView("receive");
+        applyBoardPin(data.pin, data.expires_at, data.server_now, data.ttl);
+      }
+    } else if (data.role === "sender") {
+      requestWakeLock();
+      setView("mirror");
+      mirrorPinSection.classList.add("hidden");
+      mirrorLiveSection.classList.remove("hidden");
+      mirrorBackBtn.classList.add("hidden");
+      mirrorLogoutBtn.classList.remove("hidden");
+      const vTrack = senderStream ? senderStream.getVideoTracks()[0] : null;
+      if (vTrack && vTrack.readyState === "live" && data.renegotiate) {
+        senderLiveMsg.textContent = "Reconnected automatically!";
+        senderLiveMsg.className = "status-text ok";
+        renegotiateOffer(true);
+      } else if (!vTrack || vTrack.readyState === "ended") {
+        btnResumeShare.classList.remove("hidden");
+        senderLiveMsg.textContent = "Still paired — tap Resume Share (no PIN needed)";
+        senderLiveMsg.className = "status-text warn";
+      } else {
+        senderLiveMsg.textContent = "Waiting for board to wake up…";
+        senderLiveMsg.className = "status-text warn";
+      }
+    }
+  });
+
+  socket.on("resume_failed", () => {
+    clearSession();
+    if (currentRole === "receiver") resetBoardLiveUI();
+    if (currentRole === "sender") resetSenderUI();
+    currentRole = null;
+    setView("home");
+  });
+
+  socket.on("peer_temporarily_away", (data) => {
+    if (currentRole === "receiver") {
+      setSignal("yellow");
+      showBoardToast(data.message || "Presenter screen off — holding session…", 6000);
+    } else if (currentRole === "sender") {
+      senderLiveMsg.textContent = data.message || "Board screen off — holding session…";
+      senderLiveMsg.className = "status-text warn";
+    }
+  });
+
+  socket.on("peer_reconnected", () => {
+    if (currentRole === "sender" && senderStream) {
+      senderLiveMsg.textContent = "Board is back — resuming stream…";
+      senderLiveMsg.className = "status-text ok";
+      renegotiateOffer(true);
+    } else if (currentRole === "receiver") {
+      setSignal("green");
+      showBoardToast("Presenter reconnected!", 2500);
+    }
+  });
+
+  socket.on("request_reoffer", () => {
+    if (currentRole === "sender" && senderStream) {
+      renegotiateOffer(true);
+    }
+  });
+
+  socket.on("stream_meta", (data) => {
+    if (currentRole !== "receiver" || !data) return;
+    senderHasAudio = !!data.has_audio;
+    if (!senderHasAudio) {
+      showBoardToast("No audio ticked on laptop share popup", 5000);
+    }
+  });
+
   socket.on("join_timeout", (data) => {
     if (currentRole !== "sender") return;
+    clearSession();
     resetSenderUI();
     setMirrorStatus(data.message || "Timed out.", "error");
   });
 
   socket.on("session_ended", (data) => {
+    clearSession();
+    releaseWakeLock();
     if (currentRole === "sender") {
       resetSenderUI();
       setMirrorStatus(data.message || "Session ended.", "error");
     } else if (currentRole === "receiver") {
       resetBoardLiveUI();
       setView("receive");
+      socket.emit("receiver_create");
     }
   });
 
   socket.on("webrtc_offer", async (data) => {
     if (currentRole !== "receiver" || !data.sdp) return;
-    cleanupPeer();
+    // IMPORTANT: preserve queued ICE candidates when creating/replacing peer!
+    const queued = pendingCandidates.slice();
+    cleanupPeer(false);
+    pendingCandidates = queued;
+
     pc = new RTCPeerConnection(ICE_CONFIG);
 
     pc.onicecandidate = (e) => {
@@ -764,10 +1149,9 @@
       }
 
       stopTimer();
-      if (liveView.classList.contains("hidden")) {
-        setView("live");
-      }
+      if (liveView.classList.contains("hidden")) setView("live");
       startStatsMonitor();
+      startBlankWatchdog();
     };
 
     pc.oniceconnectionstatechange = () => {
@@ -775,17 +1159,17 @@
       const st = pc.iceConnectionState;
       if (st === "connected" || st === "completed") setSignal("green");
       else if (st === "checking" || st === "disconnected") setSignal("yellow");
-      else if (st === "failed" || st === "closed") {
+      else if (st === "failed") {
         setSignal("red");
-        socket.emit("stop_session");
+        socket.emit("request_reoffer");
       }
     };
 
     await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
-    for (const c of pendingCandidates) {
+    while (pendingCandidates.length) {
+      const c = pendingCandidates.shift();
       try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch (_) {}
     }
-    pendingCandidates = [];
 
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
@@ -795,12 +1179,13 @@
   socket.on("webrtc_answer", async (data) => {
     if (currentRole !== "sender" || !pc || !data.sdp) return;
     await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
-    for (const c of pendingCandidates) {
+    while (pendingCandidates.length) {
+      const c = pendingCandidates.shift();
       try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch (_) {}
     }
-    pendingCandidates = [];
-    // Apply bitrate & 60 FPS encoding AFTER answer is set
-    applySenderEncoding(selectedQuality);
+    senderLiveMsg.textContent = "Streaming smoothly to the board";
+    senderLiveMsg.className = "status-text ok";
+    startABR();
   });
 
   socket.on("webrtc_ice", async (data) => {
@@ -812,7 +1197,7 @@
     try { await pc.addIceCandidate(new RTCIceCandidate(data.candidate)); } catch (_) {}
   });
 
-  // BOARD PRESENTATION TOOLS
+  // ---------- BOARD TOOLS (PEN, PARTIAL ERASER, PULSING FOCUS LASER) ----------
   function resizeOverlayCanvases() {
     const w = window.innerWidth;
     const h = window.innerHeight;
@@ -826,7 +1211,11 @@
   }
 
   function clearDrawCanvas() {
+    drawCtx.save();
+    drawCtx.globalCompositeOperation = "source-over";
+    drawCtx.globalAlpha = 1;
     drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+    drawCtx.restore();
     drawHistory = [];
   }
 
@@ -834,7 +1223,7 @@
     if (drawCanvas.width <= 0 || drawCanvas.height <= 0) return;
     try {
       drawHistory.push(drawCtx.getImageData(0, 0, drawCanvas.width, drawCanvas.height));
-      if (drawHistory.length > 15) drawHistory.shift();
+      if (drawHistory.length > 20) drawHistory.shift();
     } catch (_) {}
   }
 
@@ -844,20 +1233,49 @@
       return;
     }
     const snap = drawHistory.pop();
+    drawCtx.save();
+    drawCtx.globalCompositeOperation = "source-over";
+    drawCtx.globalAlpha = 1;
     drawCtx.putImageData(snap, 0, 0);
+    drawCtx.restore();
   }
 
   function applyZoomTransform() {
     zoomStage.style.transform = `translate(${panX}px, ${panY}px) scale(${zoomScale}) translateZ(0)`;
   }
 
+  function updatePenPreview() {
+    const displaySize = Math.max(6, Math.min(26, penSize));
+    penPreviewDot.style.width = `${displaySize}px`;
+    penPreviewDot.style.height = `${displaySize}px`;
+    penPreviewDot.style.background = penColor;
+    penPreviewDot.style.opacity = isHighlighter ? "0.45" : "1";
+    penSizeVal.textContent = `${penSize}px`;
+  }
+
+  function updateEraserPreview() {
+    const displaySize = Math.max(10, Math.min(34, eraserSize * 0.45));
+    eraserPreviewDot.style.width = `${displaySize}px`;
+    eraserPreviewDot.style.height = `${displaySize}px`;
+    eraserSizeVal.textContent = `${eraserSize}px`;
+    eraserCursor.style.width = `${eraserSize * zoomScale}px`;
+    eraserCursor.style.height = `${eraserSize * zoomScale}px`;
+  }
+
   function updateToolButtons() {
     document.getElementById("toolFreeze").classList.toggle("active", isFrozen);
     document.getElementById("toolLaser").classList.toggle("active", activeTool === "laser");
     document.getElementById("toolDraw").classList.toggle("active", activeTool === "draw");
+    document.getElementById("toolEraser").classList.toggle("active", activeTool === "eraser");
     document.getElementById("toolBlackout").classList.toggle("active", isBlackout);
-    drawBar.classList.toggle("hidden", activeTool !== "draw");
+
+    penDrawer.classList.toggle("hidden", activeTool !== "draw");
+    eraserDrawer.classList.toggle("hidden", activeTool !== "eraser");
+    laserDrawer.classList.toggle("hidden", activeTool !== "laser");
+
     drawCanvas.style.pointerEvents = (activeTool !== "none" || zoomScale > 1) ? "auto" : "none";
+    drawCanvas.style.cursor = activeTool === "eraser" ? "none" : activeTool === "draw" ? "crosshair" : activeTool === "laser" ? "pointer" : "grab";
+    if (activeTool !== "eraser") eraserCursor.classList.add("hidden");
   }
 
   function toggleFreeze() {
@@ -865,8 +1283,7 @@
     if (isFrozen && remoteVideo.videoWidth > 0) {
       freezeCanvas.width = remoteVideo.videoWidth;
       freezeCanvas.height = remoteVideo.videoHeight;
-      const fCtx = freezeCanvas.getContext("2d");
-      fCtx.drawImage(remoteVideo, 0, 0, freezeCanvas.width, freezeCanvas.height);
+      freezeCanvas.getContext("2d").drawImage(remoteVideo, 0, 0, freezeCanvas.width, freezeCanvas.height);
       freezeCanvas.classList.remove("hidden");
       remoteVideo.style.visibility = "hidden";
     } else {
@@ -885,6 +1302,12 @@
     wakeBoardHUD();
   }
 
+  function setTool(name) {
+    activeTool = activeTool === name ? "none" : name;
+    updateToolButtons();
+    wakeBoardHUD();
+  }
+
   function getCanvasCoords(e) {
     const rect = drawCanvas.getBoundingClientRect();
     return {
@@ -899,33 +1322,16 @@
   });
 
   document.getElementById("toolFreeze").addEventListener("click", toggleFreeze);
-
-  document.getElementById("toolLaser").addEventListener("click", () => {
-    activeTool = activeTool === "laser" ? "none" : "laser";
-    updateToolButtons();
-    wakeBoardHUD();
-  });
-
-  document.getElementById("toolDraw").addEventListener("click", () => {
-    activeTool = activeTool === "draw" ? "none" : "draw";
-    updateToolButtons();
-    wakeBoardHUD();
-  });
-
-  document.querySelectorAll(".color-dot").forEach((dot) => {
-    dot.addEventListener("click", () => {
-      drawColor = dot.dataset.color;
-      document.querySelectorAll(".color-dot").forEach((d) => d.classList.remove("active"));
-      dot.classList.add("active");
-    });
-  });
-
-  document.getElementById("btnUndoDraw").addEventListener("click", undoDraw);
-  document.getElementById("btnClearDraw").addEventListener("click", clearDrawCanvas);
+  document.getElementById("toolLaser").addEventListener("click", () => setTool("laser"));
+  document.getElementById("toolDraw").addEventListener("click", () => setTool("draw"));
+  document.getElementById("toolEraser").addEventListener("click", () => setTool("eraser"));
+  document.getElementById("toolBlackout").addEventListener("click", toggleBlackout);
+  blackoutLayer.addEventListener("click", toggleBlackout);
 
   document.getElementById("toolZoomIn").addEventListener("click", () => {
     zoomScale = Math.min(3, +(zoomScale + 0.25).toFixed(2));
     applyZoomTransform();
+    updateEraserPreview();
     updateToolButtons();
     wakeBoardHUD();
   });
@@ -934,40 +1340,90 @@
     zoomScale = Math.max(1, +(zoomScale - 0.25).toFixed(2));
     if (zoomScale === 1) { panX = 0; panY = 0; }
     applyZoomTransform();
+    updateEraserPreview();
     updateToolButtons();
     wakeBoardHUD();
   });
 
-  document.getElementById("toolBlackout").addEventListener("click", toggleBlackout);
-  blackoutLayer.addEventListener("click", toggleBlackout);
-
   document.getElementById("toolFullscreen").addEventListener("click", () => {
-    if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen?.().catch(() => {});
-    } else {
-      document.exitFullscreen?.().catch(() => {});
-    }
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
+    else document.exitFullscreen?.().catch(() => {});
   });
 
-  document.getElementById("toolStop").addEventListener("click", () => {
-    socket.emit("stop_session");
-    resetBoardLiveUI();
-    setView("receive");
+  // Pen Controls
+  document.querySelectorAll("#penColorRow .swatch").forEach((sw) => {
+    sw.addEventListener("click", () => {
+      penColor = sw.dataset.color;
+      penCustomColor.value = penColor;
+      document.querySelectorAll("#penColorRow .swatch").forEach((s) => s.classList.remove("active"));
+      sw.classList.add("active");
+      updatePenPreview();
+    });
   });
+
+  penCustomColor.addEventListener("input", () => {
+    penColor = penCustomColor.value;
+    document.querySelectorAll("#penColorRow .swatch").forEach((s) => s.classList.remove("active"));
+    updatePenPreview();
+  });
+
+  penSizeSlider.addEventListener("input", () => {
+    penSize = Number(penSizeSlider.value);
+    updatePenPreview();
+  });
+
+  btnHighlighter.addEventListener("click", () => {
+    isHighlighter = !isHighlighter;
+    btnHighlighter.classList.toggle("active", isHighlighter);
+    updatePenPreview();
+  });
+
+  document.getElementById("btnUndoPen").addEventListener("click", undoDraw);
+  document.getElementById("btnClearPen").addEventListener("click", clearDrawCanvas);
+
+  // Eraser Controls
+  eraserSizeSlider.addEventListener("input", () => {
+    eraserSize = Number(eraserSizeSlider.value);
+    updateEraserPreview();
+  });
+
+  document.getElementById("btnUndoEraser").addEventListener("click", undoDraw);
+  document.getElementById("btnClearAllEraser").addEventListener("click", clearDrawCanvas);
+
+  // Laser Controls
+  document.querySelectorAll("#laserColorRow .laser-swatch").forEach((sw) => {
+    sw.addEventListener("click", () => {
+      laserColor = sw.dataset.laser;
+      document.querySelectorAll("#laserColorRow .laser-swatch").forEach((s) => s.classList.remove("active"));
+      sw.classList.add("active");
+    });
+  });
+
+  document.querySelectorAll("[data-laser-size]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      laserRadius = Number(btn.dataset.laserSize);
+      document.querySelectorAll("[data-laser-size]").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+    });
+  });
+
+  updatePenPreview();
+  updateEraserPreview();
 
   // Wake auto-dim HUD on activity
   liveView.addEventListener("pointermove", wakeBoardHUD, { passive: true });
   liveView.addEventListener("pointerdown", wakeBoardHUD, { passive: true });
 
-  // Board keyboard shortcuts
+  // Keyboard shortcuts
   window.addEventListener("keydown", (e) => {
-    if (liveView.classList.contains("hidden")) return;
+    if (liveView.classList.contains("hidden") || !logoutModal.classList.contains("hidden")) return;
     const k = e.key.toLowerCase();
     if (k === "m") toggleBoardMute();
     else if (k === "f") toggleFreeze();
     else if (k === "b") toggleBlackout();
-    else if (k === "l") { activeTool = activeTool === "laser" ? "none" : "laser"; updateToolButtons(); wakeBoardHUD(); }
-    else if (k === "d") { activeTool = activeTool === "draw" ? "none" : "draw"; updateToolButtons(); wakeBoardHUD(); }
+    else if (k === "l") setTool("laser");
+    else if (k === "d") setTool("draw");
+    else if (k === "e") setTool("eraser");
     else if (k === "c") clearDrawCanvas();
     else if (k === "escape") {
       if (isBlackout) toggleBlackout();
@@ -975,17 +1431,66 @@
     }
   });
 
-  // POINTER INTERACTIONS (Draw / Laser / Pan)
+  function spawnFocusPulse(x, y) {
+    focusPulses.push({
+      x,
+      y,
+      r: laserRadius,
+      color: laserColor,
+      start: performance.now(),
+      duration: 1850, // appear -> double blink/pulse -> cleanly disappear!
+    });
+    laserNeedsClear = true;
+  }
+
+  function applyEraseAt(x, y, prev) {
+    drawCtx.save();
+    drawCtx.globalCompositeOperation = "destination-out";
+    drawCtx.globalAlpha = 1;
+    drawCtx.lineCap = "round";
+    drawCtx.lineJoin = "round";
+    drawCtx.lineWidth = eraserSize;
+    drawCtx.beginPath();
+    if (prev) {
+      drawCtx.moveTo(prev.x, prev.y);
+      drawCtx.lineTo(x, y);
+    } else {
+      drawCtx.moveTo(x, y);
+      drawCtx.lineTo(x + 0.1, y + 0.1);
+    }
+    drawCtx.stroke();
+    drawCtx.restore();
+  }
+
+  // Pointer drawing, partial erasing, laser focus beacon, & panning
   drawCanvas.addEventListener("pointerdown", (e) => {
     isPointerDown = true;
     drawCanvas.setPointerCapture(e.pointerId);
     const p = getCanvasCoords(e);
+
     if (activeTool === "draw") {
       saveDrawSnapshot();
       lastDrawPoint = p;
+      drawCtx.save();
+      drawCtx.globalCompositeOperation = "source-over";
+      drawCtx.globalAlpha = isHighlighter ? 0.36 : 1;
+      drawCtx.fillStyle = penColor;
+      drawCtx.beginPath();
+      drawCtx.arc(p.x, p.y, penSize / 2, 0, Math.PI * 2);
+      drawCtx.fill();
+      drawCtx.restore();
+    } else if (activeTool === "eraser") {
+      saveDrawSnapshot();
+      eraserCursor.classList.remove("hidden");
+      eraserCursor.style.left = `${e.clientX}px`;
+      eraserCursor.style.top = `${e.clientY}px`;
+      lastDrawPoint = p;
+      applyEraseAt(p.x, p.y, null);
     } else if (activeTool === "laser") {
-      laserTrail.push({ x: p.x, y: p.y, life: 1 });
-      laserNeedsClear = true;
+      lastLaserPoint = p;
+      laserDotPos = p;
+      laserDotLife = 1;
+      spawnFocusPulse(p.x, p.y);
     } else if (zoomScale > 1) {
       panStartX = e.clientX - panX;
       panStartY = e.clientY - panY;
@@ -993,20 +1498,35 @@
   });
 
   drawCanvas.addEventListener("pointermove", (e) => {
+    if (activeTool === "eraser") {
+      eraserCursor.classList.remove("hidden");
+      eraserCursor.style.left = `${e.clientX}px`;
+      eraserCursor.style.top = `${e.clientY}px`;
+    }
     if (!isPointerDown) return;
     const p = getCanvasCoords(e);
+
     if (activeTool === "draw" && lastDrawPoint) {
-      drawCtx.strokeStyle = drawColor;
-      drawCtx.lineWidth = 4;
+      drawCtx.save();
+      drawCtx.globalCompositeOperation = "source-over";
+      drawCtx.globalAlpha = isHighlighter ? 0.36 : 1;
+      drawCtx.strokeStyle = penColor;
+      drawCtx.lineWidth = isHighlighter ? penSize * 2.2 : penSize;
       drawCtx.lineCap = "round";
       drawCtx.lineJoin = "round";
       drawCtx.beginPath();
       drawCtx.moveTo(lastDrawPoint.x, lastDrawPoint.y);
       drawCtx.lineTo(p.x, p.y);
       drawCtx.stroke();
+      drawCtx.restore();
+      lastDrawPoint = p;
+    } else if (activeTool === "eraser" && lastDrawPoint) {
+      applyEraseAt(p.x, p.y, lastDrawPoint);
       lastDrawPoint = p;
     } else if (activeTool === "laser") {
-      laserTrail.push({ x: p.x, y: p.y, life: 1 });
+      lastLaserPoint = p;
+      laserDotPos = p;
+      laserDotLife = 1;
       laserNeedsClear = true;
     } else if (zoomScale > 1) {
       panX = e.clientX - panStartX;
@@ -1016,46 +1536,114 @@
   });
 
   function endPointer() {
+    if (activeTool === "laser" && lastLaserPoint) {
+      spawnFocusPulse(lastLaserPoint.x, lastLaserPoint.y);
+    }
     isPointerDown = false;
     lastDrawPoint = null;
+    lastLaserPoint = null;
   }
 
   drawCanvas.addEventListener("pointerup", endPointer);
   drawCanvas.addEventListener("pointercancel", endPointer);
+  drawCanvas.addEventListener("pointerleave", () => {
+    if (activeTool === "eraser") eraserCursor.classList.add("hidden");
+  });
 
-  // Laser animation loop (clears canvas only when needed to save GPU)
-  function laserLoop() {
-    if (!liveView.classList.contains("hidden") && (laserTrail.length > 0 || laserNeedsClear)) {
+  // Pulsing Appear-and-Disappear Laser Focus Loop
+  function hexToRgba(hex, alpha) {
+    const clean = hex.replace("#", "");
+    const num = parseInt(clean, 16);
+    const r = (num >> 16) & 255;
+    const g = (num >> 8) & 255;
+    const b = num & 255;
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+
+  function laserLoop(now) {
+    const liveOpen = !liveView.classList.contains("hidden");
+    const hasWork = focusPulses.length > 0 || laserDotLife > 0.03;
+
+    if (liveOpen && (hasWork || laserNeedsClear)) {
       laserCtx.clearRect(0, 0, laserCanvas.width, laserCanvas.height);
-      laserTrail = laserTrail.filter((pt) => pt.life > 0.04);
-      for (const pt of laserTrail) {
-        pt.life *= 0.86;
+
+      // Live pointer dot while moving
+      if (laserDotPos && laserDotLife > 0.03) {
         laserCtx.beginPath();
-        laserCtx.arc(pt.x, pt.y, 7 + (1 - pt.life) * 4, 0, Math.PI * 2);
-        laserCtx.fillStyle = `rgba(251, 113, 133, ${pt.life})`;
-        laserCtx.shadowColor = "rgba(239, 68, 68, 0.9)";
-        laserCtx.shadowBlur = 18;
+        laserCtx.arc(laserDotPos.x, laserDotPos.y, 8, 0, Math.PI * 2);
+        laserCtx.fillStyle = hexToRgba(laserColor, laserDotLife);
+        laserCtx.shadowColor = laserColor;
+        laserCtx.shadowBlur = 22;
+        laserCtx.fill();
+        laserCtx.shadowBlur = 0;
+        if (!isPointerDown) laserDotLife *= 0.88;
+      }
+
+      // Focus pulses: appear -> double blink/pulse -> disappear cleanly
+      focusPulses = focusPulses.filter((p) => now - p.start < p.duration);
+      for (const p of focusPulses) {
+        const t = (now - p.start) / p.duration; // 0..1
+        // Smooth appear & disappear wave (2 crisp focus blinks)
+        const envelope = Math.sin(Math.PI * t);
+        const blink = 0.35 + 0.65 * Math.abs(Math.sin(Math.PI * 2.5 * t));
+        const alpha = Math.max(0, envelope * blink);
+
+        const outerR = p.r * (0.55 + 0.65 * t);
+        const innerR = p.r * (0.3 + 0.28 * Math.sin(Math.PI * 2 * t));
+
+        // Soft spotlight halo
+        laserCtx.beginPath();
+        laserCtx.arc(p.x, p.y, outerR, 0, Math.PI * 2);
+        laserCtx.fillStyle = hexToRgba(p.color, alpha * 0.22);
+        laserCtx.fill();
+
+        // Outer pulsing ring
+        laserCtx.beginPath();
+        laserCtx.arc(p.x, p.y, outerR, 0, Math.PI * 2);
+        laserCtx.strokeStyle = hexToRgba(p.color, alpha * 0.95);
+        laserCtx.lineWidth = 3.5;
+        laserCtx.shadowColor = p.color;
+        laserCtx.shadowBlur = 20;
+        laserCtx.stroke();
+
+        // Inner crisp ring
+        laserCtx.beginPath();
+        laserCtx.arc(p.x, p.y, Math.max(6, innerR), 0, Math.PI * 2);
+        laserCtx.strokeStyle = `rgba(255, 255, 255, ${alpha * 0.9})`;
+        laserCtx.lineWidth = 2;
+        laserCtx.stroke();
+
+        // Glowing centre dot
+        laserCtx.beginPath();
+        laserCtx.arc(p.x, p.y, 7, 0, Math.PI * 2);
+        laserCtx.fillStyle = hexToRgba(p.color, alpha);
         laserCtx.fill();
         laserCtx.shadowBlur = 0;
       }
-      if (laserTrail.length === 0) laserNeedsClear = false;
+
+      if (focusPulses.length === 0 && laserDotLife <= 0.03) {
+        laserNeedsClear = false;
+      }
     }
     requestAnimationFrame(laserLoop);
   }
-  laserLoop();
+  requestAnimationFrame(laserLoop);
 
   window.addEventListener("resize", () => {
     if (!liveView.classList.contains("hidden")) resizeOverlayCanvases();
   });
 
-  // Auto-open Mirror view if launched from QR URL (?mode=mirror&pin=1234)
+  // Launch via QR URL (?mode=mirror&pin=1234)
   const params = new URLSearchParams(window.location.search);
   const urlMode = params.get("mode");
   const urlPin = (params.get("pin") || "").replace(/\D/g, "").slice(0, 4);
   if (urlMode === "mirror") {
     document.getElementById("btnMirror").click();
     if (urlPin.length === 4 && supportsDesktopScreenShare()) {
-      urlPin.split("").forEach((d, i) => { pinInputs[i].value = d; });
+      urlPin.split("").forEach((d, i) => {
+        pinInputs[i].value = d;
+        pinInputs[i].classList.add("filled");
+      });
       submitPin(urlPin);
     }
   }
