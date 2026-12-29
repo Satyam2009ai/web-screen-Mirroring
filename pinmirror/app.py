@@ -35,7 +35,6 @@ def generate_unique_pin():
         pin = f"{secrets.randbelow(10000):04d}"
         if pin not in pin_to_room:
             return pin
-    # Fallback scan if somehow crowded
     for num in range(10000):
         pin = f"{num:04d}"
         if pin not in pin_to_room:
@@ -107,7 +106,6 @@ def pin_rotation_loop():
                     if old_sender:
                         to_notify_timeout.append(old_sender)
 
-            # Cleanup stale rate-limit records
             for ip, rec in list(wrong_attempts.items()):
                 if now > rec["blocked_until"] and (now - rec["first_ts"]) > WRONG_WINDOW * 2:
                     del wrong_attempts[ip]
@@ -119,7 +117,11 @@ def pin_rotation_loop():
                 to=r_sid,
             )
         for s_sid in to_notify_timeout:
-            socketio.emit("join_timeout", {"message": "Connection timed out. Please re-enter the new PIN."}, to=s_sid)
+            socketio.emit(
+                "join_timeout",
+                {"message": "Connection timed out. Please re-enter the new PIN."},
+                to=s_sid,
+            )
 
 
 @app.route("/")
@@ -145,7 +147,6 @@ def on_receiver_create():
     notify_old_sender = None
 
     with state_lock:
-        # Remove any previous room owned by this socket
         prev = sid_to_room.pop(sid, None)
         if prev:
             old_room = destroy_room_locked(prev[0])
@@ -245,7 +246,10 @@ def on_sender_join_pin(data):
                 rec["blocked_until"] = now + COOLDOWN_SEC
                 rec["count"] = 0
                 wrong_attempts[ip] = rec
-                emit("pin_rejected", {"message": f"Too many wrong PINs. Wait {COOLDOWN_SEC}s.", "cooldown": COOLDOWN_SEC})
+                emit(
+                    "pin_rejected",
+                    {"message": f"Too many wrong PINs. Wait {COOLDOWN_SEC}s.", "cooldown": COOLDOWN_SEC},
+                )
                 return
             wrong_attempts[ip] = rec
             if room and room["status"] != "waiting":
@@ -254,7 +258,6 @@ def on_sender_join_pin(data):
                 emit("pin_rejected", {"message": "PIN expired or invalid."})
             return
 
-        # Clean up any previous room association for this sender
         prev = sid_to_room.pop(sid, None)
         if prev and prev[1] == "sender":
             old_r = rooms.get(prev[0])
@@ -266,7 +269,6 @@ def on_sender_join_pin(data):
                     to=old_r["receiver_sid"],
                 )
 
-        # Clear wrong attempts on valid join
         wrong_attempts.pop(ip, None)
 
         room["status"] = "joining"
@@ -298,6 +300,27 @@ def on_sender_cancel():
             {"pin": new_pin, "expires_at": exp, "server_now": now, "ttl": PIN_TTL, "reason": "cancelled"},
             to=r_sid,
         )
+
+
+@socketio.on("stream_meta")
+def on_stream_meta(data):
+    sid = request.sid
+    with state_lock:
+        entry = sid_to_room.get(sid)
+        if not entry or entry[1] != "sender":
+            return
+        room = rooms.get(entry[0])
+        if not room or room.get("sender_sid") != sid:
+            return
+        target = room["receiver_sid"]
+    emit(
+        "stream_meta",
+        {
+            "has_audio": bool((data or {}).get("has_audio")),
+            "quality": str((data or {}).get("quality", "1080p"))[:10],
+        },
+        to=target,
+    )
 
 
 @socketio.on("webrtc_offer")
